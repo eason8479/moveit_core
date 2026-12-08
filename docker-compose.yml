@@ -1,0 +1,20 @@
+# Example command:
+#   Humble on a NVIDIA system:
+#   DOCKER_IMAGE=humble-humble-tutorial-source docker compose run gpu
+#   Rolling without discrete graphics:
+#   DOCKER_IMAGE=main-rolling-tutorial-source compose run cpu
+
+services:
+  cpu:
+    image: ${DOCKER_IMAGE}
+    container_name: moveit2_container
+    privileged: true
+    network_mode: host
+    command: /bin/bash
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - $XAUTHORITY:/root/.Xauthority
+    environment:
+      QT_X11_NO_MITSHM: 1
+      DISPLAY: $DISPLAY
+      FASTDDS_BUILTIN_TRANSPORTS: UDPv4

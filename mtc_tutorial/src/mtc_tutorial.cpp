@@ -17,25 +17,29 @@
 
 #include <vector>
 
+// Linux 標準 Socket 標頭檔 (TCP)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
 static const rclcpp::Logger LOGGER = rclcpp::get_logger("mtc_tutorial");
 namespace mtc = moveit::task_constructor;
 
-class MTCTaskNode
-{
-public:
-  MTCTaskNode(const rclcpp::NodeOptions& options);
+class MTCTaskNode{
+    public:
+        MTCTaskNode(const rclcpp::NodeOptions& options);
 
-  rclcpp::node_interfaces::NodeBaseInterface::SharedPtr getNodeBaseInterface();
+        rclcpp::node_interfaces::NodeBaseInterface::SharedPtr getNodeBaseInterface();
 
-  void doTask();
+        void doTask();
 
-  void setupPlanningScene();
+        void setupPlanningScene();
 
-private:
-  // Compose an MTC task from a series of stages.
-  mtc::Task createTask();
-  mtc::Task task_;
-  rclcpp::Node::SharedPtr node_;
+    private:
+        // Compose an MTC task from a series of stages.
+        mtc::Task createTask();
+        mtc::Task task_;
+        rclcpp::Node::SharedPtr node_;
 };
 
 rclcpp::node_interfaces::NodeBaseInterface::SharedPtr MTCTaskNode::getNodeBaseInterface()
@@ -50,22 +54,22 @@ MTCTaskNode::MTCTaskNode(const rclcpp::NodeOptions& options)
 
 void MTCTaskNode::setupPlanningScene()
 {
-  moveit_msgs::msg::CollisionObject object;
-  object.id = "object";
-  object.header.frame_id = "world";
-  object.primitives.resize(1);
-  object.primitives[0].type = shape_msgs::msg::SolidPrimitive::CYLINDER;
-  object.primitives[0].dimensions = { 0.1, 0.02 };
+    moveit_msgs::msg::CollisionObject object;
+    object.id = "object";
+    object.header.frame_id = "world";
+    object.primitives.resize(1);
+    object.primitives[0].type = shape_msgs::msg::SolidPrimitive::CYLINDER;
+    object.primitives[0].dimensions = { 0.1, 0.02 };
 
-  geometry_msgs::msg::Pose pose;
-  pose.position.x = 0.5;
-  pose.position.y = -0.25;
-  pose.position.z = 0.9;
-  pose.orientation.w = 1.0;
-  object.pose = pose;
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = -0.45;
+    pose.position.y = 0.0;
+    pose.position.z = 0.9;
+    pose.orientation.w = 1.0;
+    object.pose = pose;
 
-  moveit::planning_interface::PlanningSceneInterface psi;
-  psi.applyCollisionObject(object);
+    moveit::planning_interface::PlanningSceneInterface psi;
+    psi.applyCollisionObject(object);
 }
 
 void MTCTaskNode::doTask()
@@ -270,7 +274,7 @@ mtc::Task MTCTaskNode::createTask(){
         geometry_msgs::msg::Vector3Stamped vec;
         vec.header.frame_id = hand_frame;
         vec.vector.z = 1.0;
-        stage->setDirection(vec);
+        stage -> setDirection(vec);
         task.add(std::move(stage));
     }
 
@@ -354,8 +358,10 @@ mtc::Task MTCTaskNode::createTask(){
             stage->setObject("object");
 
             geometry_msgs::msg::PoseStamped target_pose_msg;
-            target_pose_msg.header.frame_id = "object";
-            target_pose_msg.pose.position.y = 0.5;
+            target_pose_msg.header.frame_id = "world";
+            target_pose_msg.pose.position.x = 0.45;
+            target_pose_msg.pose.position.y = 0.0;
+            target_pose_msg.pose.position.z = 0.9;
             target_pose_msg.pose.orientation.w = 1.0;
             stage->setPose(target_pose_msg);
             stage->setMonitoredStage(attach_object_stage);  // Hook into attach_object_stage
@@ -410,6 +416,78 @@ mtc::Task MTCTaskNode::createTask(){
     return task;
 }
 
+
+
+
+// 封裝一個等待 TCP 訊號的函式
+void waitForTcpSignal(int port, const std::string& expected_cmd = "START") {
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("tcp_wait"), "無法建立 Socket");
+        return;
+    }
+
+    // 允許 Port 重複使用，避免程式重啟時出現 Address already in use 錯誤
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY; // 監聽所有網卡介面
+    address.sin_port = htons(port);
+
+    if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("tcp_wait"), "Bind Port %d 失敗", port);
+        close(server_fd);
+        return;
+    }
+
+    if (listen(server_fd, 1) < 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("tcp_wait"), "Listen 失敗");
+        close(server_fd);
+        return;
+    }
+
+    RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "正在等待 TCP 連線 (Port: %d)，請傳送 '%s' 以啟動任務...", port, expected_cmd.c_str());
+
+    while (rclcpp::ok()) {
+        sockaddr_in client_addr{};
+        socklen_t addrlen = sizeof(client_addr);
+        
+        // 程式會停在這裡，直到有外部 TCP 連入
+        int client_socket = accept(server_fd, (struct sockaddr*)&client_addr, &addrlen);
+        if (client_socket < 0) {
+            continue;
+        }
+
+        char buffer[1024] = {0};
+        ssize_t valread = read(client_socket, buffer, sizeof(buffer) - 1);
+        
+        if (valread > 0) {
+            std::string received(buffer);
+            // 檢查收到的訊息是否包含預期指令（用 find 可忽略換行符號 \n 或 \r\n）
+            if (received.find(expected_cmd) != std::string::npos) {
+                RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "收到啟動訊號！準備執行 MTC 任務。");
+                
+                // 禮貌性回覆一個 OK 給發送端（可選）
+                std::string reply = "OK\n";
+                send(client_socket, reply.c_str(), reply.length(), 0);
+                
+                close(client_socket);
+                break; // 跳出迴圈，結束等待
+            } else {
+                RCLCPP_WARN(rclcpp::get_logger("tcp_wait"), "收到未知指令: %s (繼續等待中)", received.c_str());
+            }
+        }
+        close(client_socket);
+    }
+
+    close(server_fd);
+}
+
+
+
+
 int main(int argc, char** argv){
     rclcpp::init(argc, argv);
 
@@ -426,7 +504,14 @@ int main(int argc, char** argv){
     });
 
     mtc_task_node->setupPlanningScene();
-    mtc_task_node->doTask();
+
+    /*在這裡等待*/
+    waitForTcpSignal(5005, "START");
+
+    // 收到訊號後，若 ROS 仍在正常運作則繼續執行
+    if (rclcpp::ok()) {
+        mtc_task_node->doTask();
+    }
 
     spin_thread->join();
     rclcpp::shutdown();

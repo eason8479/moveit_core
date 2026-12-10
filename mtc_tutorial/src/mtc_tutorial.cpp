@@ -420,7 +420,7 @@ mtc::Task MTCTaskNode::createTask(){
 
 
 // 封裝一個等待 TCP 訊號的函式
-void waitForTcpSignal(int port, const std::string& expected_cmd = "START") {
+void waitForTcpSignal(int port) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
         RCLCPP_ERROR(rclcpp::get_logger("tcp_wait"), "無法建立 Socket");
@@ -448,7 +448,7 @@ void waitForTcpSignal(int port, const std::string& expected_cmd = "START") {
         return;
     }
 
-    RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "正在等待 TCP 連線 (Port: %d)，請傳送 '%s' 以啟動任務...", port, expected_cmd.c_str());
+    //RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "正在等待 TCP 連線 (Port: %d)，請傳送 '%s' 以啟動任務...", port, expected_cmd.c_str());
 
     while (rclcpp::ok()) {
         sockaddr_in client_addr{};
@@ -465,6 +465,18 @@ void waitForTcpSignal(int port, const std::string& expected_cmd = "START") {
         
         if (valread > 0) {
             std::string received(buffer);
+            
+            RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "收到啟動訊號！準備執行 MTC 任務。");
+                
+            // 禮貌性回覆一個 OK 給發送端（可選）
+            std::string reply = "OK\n";
+            send(client_socket, reply.c_str(), reply.length(), 0);
+            
+            close(client_socket);
+            break; // 跳出迴圈，結束等待
+
+
+            /*
             // 檢查收到的訊息是否包含預期指令（用 find 可忽略換行符號 \n 或 \r\n）
             if (received.find(expected_cmd) != std::string::npos) {
                 RCLCPP_INFO(rclcpp::get_logger("tcp_wait"), "收到啟動訊號！準備執行 MTC 任務。");
@@ -478,6 +490,7 @@ void waitForTcpSignal(int port, const std::string& expected_cmd = "START") {
             } else {
                 RCLCPP_WARN(rclcpp::get_logger("tcp_wait"), "收到未知指令: %s (繼續等待中)", received.c_str());
             }
+            */
         }
         close(client_socket);
     }
@@ -506,7 +519,7 @@ int main(int argc, char** argv){
     mtc_task_node->setupPlanningScene();
 
     /*在這裡等待*/
-    waitForTcpSignal(5005, "START");
+    waitForTcpSignal(5005);
 
     // 收到訊號後，若 ROS 仍在正常運作則繼續執行
     if (rclcpp::ok()) {

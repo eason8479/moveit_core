@@ -25,6 +25,11 @@
 static const rclcpp::Logger LOGGER = rclcpp::get_logger("mtc_tutorial");
 namespace mtc = moveit::task_constructor;
 
+// define global variable for "panda arm". If the arm are change, please change those as well
+const std::string& arm_group_name = "panda_arm";
+const std::string& hand_group_name = "hand";
+const std::string& hand_frame = "panda_hand";
+
 class MTCTaskNode{
     public:
         MTCTaskNode(const rclcpp::NodeOptions& options);
@@ -32,7 +37,6 @@ class MTCTaskNode{
         rclcpp::node_interfaces::NodeBaseInterface::SharedPtr getNodeBaseInterface();
 
         void doTask();
-
         void setupPlanningScene();
 
     private:
@@ -42,9 +46,8 @@ class MTCTaskNode{
         rclcpp::Node::SharedPtr node_;
 };
 
-rclcpp::node_interfaces::NodeBaseInterface::SharedPtr MTCTaskNode::getNodeBaseInterface()
-{
-  return node_->get_node_base_interface();
+rclcpp::node_interfaces::NodeBaseInterface::SharedPtr MTCTaskNode::getNodeBaseInterface(){
+    return node_->get_node_base_interface();
 }
 
 MTCTaskNode::MTCTaskNode(const rclcpp::NodeOptions& options)
@@ -52,8 +55,7 @@ MTCTaskNode::MTCTaskNode(const rclcpp::NodeOptions& options)
 {
 }
 
-void MTCTaskNode::setupPlanningScene()
-{
+void MTCTaskNode::setupPlanningScene(){
     moveit_msgs::msg::CollisionObject object;
     object.id = "object";
     object.header.frame_id = "world";
@@ -72,47 +74,40 @@ void MTCTaskNode::setupPlanningScene()
     psi.applyCollisionObject(object);
 }
 
-void MTCTaskNode::doTask()
-{
-  task_ = createTask();
+void MTCTaskNode::doTask(){
 
-  try
-  {
-    task_.init();
-  }
-  catch (mtc::InitStageException& e)
-  {
-    RCLCPP_ERROR_STREAM(LOGGER, e);
+    task_ = createTask();
+
+    try{
+        task_.init();
+    }
+    catch (mtc::InitStageException& e){
+        RCLCPP_ERROR_STREAM(LOGGER, e);
+        return;
+    }
+
+    if (!task_.plan(5)){
+        RCLCPP_ERROR_STREAM(LOGGER, "Task planning failed");
+        return;
+    }
+    task_.introspection().publishSolution(*task_.solutions().front());
+
+    auto result = task_.execute(*task_.solutions().front());
+    if (result.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS){
+        RCLCPP_ERROR_STREAM(LOGGER, "Task execution failed");
+        return;
+    }
+
     return;
-  }
-
-  if (!task_.plan(5))
-  {
-    RCLCPP_ERROR_STREAM(LOGGER, "Task planning failed");
-    return;
-  }
-  task_.introspection().publishSolution(*task_.solutions().front());
-
-  auto result = task_.execute(*task_.solutions().front());
-  if (result.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS)
-  {
-    RCLCPP_ERROR_STREAM(LOGGER, "Task execution failed");
-    return;
-  }
-
-  return;
 }
 
 // A inbetween task, wich connect robot arm position from previouse one to next one
 void connecting_action(
-    const std::string& arm_group_name, 
-    const std::string& hand_group_name, 
-    const std::string sub_task_name,
     const std::shared_ptr<mtc::solvers::PipelinePlanner>& sampling_planner,
     mtc::Task* task_ptr){
 
     auto sub_task = std::make_unique<mtc::stages::Connect> (
-        sub_task_name,
+        "connect action",
         mtc::stages::Connect::GroupPlannerVector{ 
             { arm_group_name, sampling_planner },
             { hand_group_name, sampling_planner } 
@@ -124,82 +119,172 @@ void connecting_action(
 
 
     task_ptr -> add(std::move(sub_task));
+    return;
 }
 
-/*
-Hand can only be open or close.
-Pass anything else will cause error.
-*/
-void hand_action(
-    const std::string& hand_group_name, 
-    const std::string& hand_frame,
+void relative_action(
+    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
+    mtc::Task* task_ptr,
+    const std::string& relative_to,
+    const double relative_x,
+    const double relative_y,
+    const double relative_z
+    ){
+
+    auto sub_task = std::make_unique<mtc::stages::MoveRelative>("relative move", cartesian_planner);
+
+    sub_task->properties().configureInitFrom(mtc::Stage::PARENT, { "group" });
+    sub_task->setMinMaxDistance(0.1, 0.15);
+    sub_task->setIKFrame(hand_frame);
+    //sub_task->properties().set("marker_ns", "lift_object");
+
+    // Set relative move direction
+    geometry_msgs::msg::Vector3Stamped vec;
+    vec.header.frame_id = relative_to;
+    vec.vector.x = relative_x;
+    vec.vector.y = relative_y;
+    vec.vector.z = relative_z;
+    
+    sub_task->setDirection(vec);
+    task_ptr -> add(std::move(sub_task));
+}
+
+
+void close_hand(
     const std::vector<std::string> hand_collision_name,
-    const std::string action,
+    const std::string object_name,
     const std::shared_ptr<mtc::solvers::JointInterpolationPlanner>& interpolation_planner,
     mtc::Task* task_ptr,
-    mtc::Stage** attach_object_stage = nullptr,
+    mtc::Stage** attach_object_stage = nullptr
+    ){
+
+    // 1. allow collision
+    {
+        auto sub_task_1 = std::make_unique<mtc::stages::ModifyPlanningScene>("allow collision (hand,object)");
+        sub_task_1 -> allowCollisions(object_name, hand_collision_name, true);
+        task_ptr -> add(std::move(sub_task_1));
+    }
+    
+    // 2. close hand
+    {
+        auto sub_task_2 = std::make_unique<mtc::stages::MoveTo>("close hand", interpolation_planner);
+        sub_task_2 -> setGroup(hand_group_name);
+        sub_task_2 -> setGoal("close");
+
+        task_ptr -> add(std::move(sub_task_2));
+    }
+
+    // 3. attach object
+    {
+        auto sub_task_3 = std::make_unique<mtc::stages::ModifyPlanningScene>("attach object");
+        sub_task_3 -> attachObject(object_name, hand_frame);
+        *attach_object_stage = sub_task_3.get();
+        task_ptr -> add(std::move(sub_task_3));
+    }
+
+    return;
+}
+
+void open_hand(
+    const std::vector<std::string> hand_collision_name,
+    const std::shared_ptr<mtc::solvers::JointInterpolationPlanner>& interpolation_planner,
+    mtc::Task* task_ptr,
     std::optional<std::string> object_name = std::nullopt
     ){
     
-    std::unique_ptr<mtc::stages::MoveTo> sub_task;
+    // 1. open hand (no matter what)
+    {
+        auto sub_task_1 = std::make_unique<mtc::stages::MoveTo>("open hand", interpolation_planner);
+        sub_task_1 -> setGroup(hand_group_name);
+        sub_task_1 -> setGoal("open");
 
-    if (action == "close"){
-        // 1. allow collision
-        {
-            auto sub_task_1 = std::make_unique<mtc::stages::ModifyPlanningScene>("allow collision (hand,object)");
-            sub_task_1 -> allowCollisions("object", hand_collision_name, true);
-            task_ptr -> add(std::move(sub_task_1));
-        }
-        
-        {
-            // 2. close hand
-            std::unique_ptr<mtc::stages::MoveTo> sub_task_2 = std::make_unique<mtc::stages::MoveTo>("close hand", interpolation_planner);
-            sub_task_2 -> setGroup(hand_group_name);
-            sub_task_2 -> setGoal(action);
+        task_ptr -> add(std::move(sub_task_1));
+    }
 
+    // only do 2 & 3 when there's input object_name
+    if (object_name.has_value()){
+        std::string target_object_name = *object_name;
+        {
+            auto sub_task_2 = std::make_unique<mtc::stages::ModifyPlanningScene>("forbid collision (hand,object)");
+            sub_task_2 -> allowCollisions(target_object_name, hand_collision_name, false);
             task_ptr -> add(std::move(sub_task_2));
         }
 
-        // 3. attach object
         {
-            auto stage = std::make_unique<mtc::stages::ModifyPlanningScene>("attach object");
-            stage->attachObject("object", hand_frame);
-            *attach_object_stage = stage.get();
-            task_ptr -> add(std::move(stage));
-        }
-    }
-
-    else if (action == "open"){
-        // 1. open hand (no matter what)
-        {
-            sub_task = std::make_unique<mtc::stages::MoveTo>("open hand", interpolation_planner);
-            sub_task -> setGroup(hand_group_name);
-            sub_task -> setGoal(action);
-
-            task_ptr -> add(std::move(sub_task));
-        }
-
-        // only do 2 & 3 when there's input object_name
-        if (object_name.has_value()){
-            {
-                auto stage =
-                    std::make_unique<mtc::stages::ModifyPlanningScene>("forbid collision (hand,object)");
-                stage -> allowCollisions("object", hand_collision_name, false);
-                task_ptr -> add(std::move(stage));
-            }
-
-            {
-                auto stage = std::make_unique<mtc::stages::ModifyPlanningScene>("detach object");
-                stage -> detachObject("object", hand_frame);
-                task_ptr -> add(std::move(stage));
-            }
+            auto sub_task_3 = std::make_unique<mtc::stages::ModifyPlanningScene>("detach object");
+            sub_task_3 -> detachObject(target_object_name, hand_frame);
+            task_ptr -> add(std::move(sub_task_3));
         }
     }
 
     return;
 }
 
+void gen_grasp_pose(
+    const std::string object_name,
+    mtc::Stage* state_ptr,
+    mtc::Task* task_ptr
+    ){
+    // Sample grasp pose
+    auto stage = std::make_unique<mtc::stages::GenerateGraspPose>("generate grasp pose");
 
+    stage -> properties().configureInitFrom(mtc::Stage::PARENT);
+    stage -> properties().set("marker_ns", "grasp_pose");
+    stage -> setPreGraspPose("open"); // grasp is from "open" to "close", so "pre-pose" == "open"
+    stage -> setObject(object_name);
+    stage -> setAngleDelta(M_PI / 12);
+    stage -> setMonitoredStage(state_ptr);  // Hook into current state
+
+    Eigen::Isometry3d grasp_frame_transform;
+    Eigen::Quaterniond q = Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitX()) *
+                            Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitY()) *
+                            Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ());
+    grasp_frame_transform.linear() = q.matrix();
+    grasp_frame_transform.translation().z() = 0.1;
+
+    // Compute IK
+    auto wrapper = std::make_unique<mtc::stages::ComputeIK>("grasp pose IK", std::move(stage));
+    wrapper -> setMaxIKSolutions(8);
+    wrapper -> setMinSolutionDistance(1.0);
+    wrapper -> setIKFrame(grasp_frame_transform, hand_frame);
+    wrapper -> properties().configureInitFrom(mtc::Stage::PARENT, { "eef", "group" });
+    wrapper -> properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+
+    task_ptr -> add(std::move(wrapper));
+    return;
+}
+
+void gen_place_pose(
+    const std::string object_name,
+    mtc::Stage* state_ptr,
+    mtc::Task* task_ptr
+    ){
+    // Sample place pose
+    auto stage = std::make_unique<mtc::stages::GeneratePlacePose>("generate place pose");
+    stage -> properties().configureInitFrom(mtc::Stage::PARENT);
+    stage -> properties().set("marker_ns", "place_pose");
+    stage -> setObject(object_name);
+
+    geometry_msgs::msg::PoseStamped target_pose_msg;
+    target_pose_msg.header.frame_id = "world";
+    target_pose_msg.pose.position.x = 0.45;
+    target_pose_msg.pose.position.y = 0.0;
+    target_pose_msg.pose.position.z = 0.9;
+    target_pose_msg.pose.orientation.w = 1.0;
+    stage -> setPose(target_pose_msg);
+    stage -> setMonitoredStage(state_ptr);  // Hook into attach_object_stage
+
+    // Compute IK
+    auto wrapper = std::make_unique<mtc::stages::ComputeIK>("place pose IK", std::move(stage));
+    wrapper -> setMaxIKSolutions(2);
+    wrapper -> setMinSolutionDistance(1.0);
+    wrapper -> setIKFrame("object");
+    wrapper -> properties().configureInitFrom(mtc::Stage::PARENT, { "eef", "group" });
+    wrapper -> properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+
+    task_ptr -> add(std::move(wrapper));
+    return;
+}
 
 
 mtc::Task MTCTaskNode::createTask(){
@@ -208,10 +293,6 @@ mtc::Task MTCTaskNode::createTask(){
 
     task.stages()->setName("demo task");
     task.loadRobotModel(node_);
-
-    const std::string& arm_group_name = "panda_arm";
-    const std::string& hand_group_name = "hand";
-    const std::string& hand_frame = "panda_hand";
 
     // name of the hand for enable/disable collision
     const std::vector<std::string> hand_collision_name = 
@@ -242,19 +323,14 @@ mtc::Task MTCTaskNode::createTask(){
     cartesian_planner->setMaxAccelerationScalingFactor(1.0);
     cartesian_planner->setStepSize(.01);
 
-    hand_action(
-        hand_group_name,
-        hand_frame,
+    // pre-action step, open arm + move to the first pose (with connecting_action)
+    open_hand(
         hand_collision_name,
-        /*action = */ "open",
         interpolation_planner,
         task_ptr
     );
 
     connecting_action(
-        arm_group_name, 
-        hand_group_name, 
-        /*sub_task_name = */ "move to pick",
         sampling_planner,
         task_ptr
     );
@@ -263,146 +339,68 @@ mtc::Task MTCTaskNode::createTask(){
     // grasp start
     mtc::Stage* attach_object_stage = nullptr;  // Forward attach_object_stage to place pose generator
 
-    {
-        auto stage = std::make_unique<mtc::stages::MoveRelative>("approach object", cartesian_planner);
-        stage->properties().set("marker_ns", "approach_object");
-        stage->properties().set("link", hand_frame);
-        stage->properties().configureInitFrom(mtc::Stage::PARENT, { "group" });
-        stage->setMinMaxDistance(0.05, 0.1);
-
-        // Set hand forward direction
-        geometry_msgs::msg::Vector3Stamped vec;
-        vec.header.frame_id = hand_frame;
-        vec.vector.z = 1.0;
-        stage -> setDirection(vec);
-        task.add(std::move(stage));
-    }
-
-    {
-        // Sample grasp pose
-        auto stage = std::make_unique<mtc::stages::GenerateGraspPose>("generate grasp pose");
-        stage->properties().configureInitFrom(mtc::Stage::PARENT);
-        stage->properties().set("marker_ns", "grasp_pose");
-        stage->setPreGraspPose("open");
-        stage->setObject("object");
-        stage->setAngleDelta(M_PI / 12);
-        stage->setMonitoredStage(current_state_ptr);  // Hook into current state
-
-        Eigen::Isometry3d grasp_frame_transform;
-        Eigen::Quaterniond q = Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitX()) *
-                                Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitY()) *
-                                Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ());
-        grasp_frame_transform.linear() = q.matrix();
-        grasp_frame_transform.translation().z() = 0.1;
-
-        // Compute IK
-        auto wrapper =
-            std::make_unique<mtc::stages::ComputeIK>("grasp pose IK", std::move(stage));
-        wrapper->setMaxIKSolutions(8);
-        wrapper->setMinSolutionDistance(1.0);
-        wrapper->setIKFrame(grasp_frame_transform, hand_frame);
-        wrapper->properties().configureInitFrom(mtc::Stage::PARENT, { "eef", "group" });
-        wrapper->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
-        task.add(std::move(wrapper));
-    }
-
-    hand_action(
-        hand_group_name,
-        hand_frame,
-        hand_collision_name,
-        /*action = */ "close",
-        interpolation_planner,
+    relative_action(
+        cartesian_planner,
         task_ptr,
-        &attach_object_stage,
-        "object"
+        /*relative_to = */hand_frame,
+        /*relative_x =*/ 0.0,
+        /*relative_y =*/ 0.0,
+        /*relative_z =*/ 1.0
     );
 
-    {
-        auto stage =
-            std::make_unique<mtc::stages::MoveRelative>("lift object", cartesian_planner);
-        stage->properties().configureInitFrom(mtc::Stage::PARENT, { "group" });
-        stage->setMinMaxDistance(0.1, 0.15);
-        stage->setIKFrame(hand_frame);
-        stage->properties().set("marker_ns", "lift_object");
 
-        // Set upward direction
-        geometry_msgs::msg::Vector3Stamped vec;
-        vec.header.frame_id = "world";
-        vec.vector.z = 1.0;
-        stage->setDirection(vec);
-        task.add(std::move(stage));
-    }
+    gen_grasp_pose(
+        "object",
+        current_state_ptr,
+        task_ptr
+    );
+
+    close_hand(
+        hand_collision_name,
+        /*object_name =*/ "object",
+        interpolation_planner,
+        task_ptr,
+        &attach_object_stage
+    );
+
+    relative_action(
+        cartesian_planner,
+        task_ptr,
+        /*relative_to = */"world",
+        /*relative_x =*/ 0.0,
+        /*relative_y =*/ 0.0,
+        /*relative_z =*/ 1.0
+    );
     // grasp end
 
     connecting_action(
-        arm_group_name, 
-        hand_group_name, 
-        /*sub_task_name = */ "move to place",
         sampling_planner,
         task_ptr
     );
 
 
     // place start
-    {
-        auto place = std::make_unique<mtc::SerialContainer>("place object");
-        task.properties().exposeTo(place->properties(), { "eef", "group", "ik_frame" });
-        place->properties().configureInitFrom(mtc::Stage::PARENT,
-                                            { "eef", "group", "ik_frame" });
+    gen_place_pose(
+        "object",
+        attach_object_stage,
+        task_ptr
+    );
+    
+    open_hand(
+        hand_collision_name,
+        interpolation_planner,
+        task_ptr,
+        /*object_name =*/ "object"
+    );
 
-        {
-            // Sample place pose
-            auto stage = std::make_unique<mtc::stages::GeneratePlacePose>("generate place pose");
-            stage->properties().configureInitFrom(mtc::Stage::PARENT);
-            stage->properties().set("marker_ns", "place_pose");
-            stage->setObject("object");
-
-            geometry_msgs::msg::PoseStamped target_pose_msg;
-            target_pose_msg.header.frame_id = "world";
-            target_pose_msg.pose.position.x = 0.45;
-            target_pose_msg.pose.position.y = 0.0;
-            target_pose_msg.pose.position.z = 0.9;
-            target_pose_msg.pose.orientation.w = 1.0;
-            stage->setPose(target_pose_msg);
-            stage->setMonitoredStage(attach_object_stage);  // Hook into attach_object_stage
-
-            // Compute IK
-            auto wrapper =
-                std::make_unique<mtc::stages::ComputeIK>("place pose IK", std::move(stage));
-            wrapper->setMaxIKSolutions(2);
-            wrapper->setMinSolutionDistance(1.0);
-            wrapper->setIKFrame("object");
-            wrapper->properties().configureInitFrom(mtc::Stage::PARENT, { "eef", "group" });
-            wrapper->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
-            task.add(std::move(wrapper));
-        }
-
-        hand_action(
-            hand_group_name,
-            hand_frame,
-            hand_collision_name,
-            /*action = */ "open",
-            interpolation_planner,
-            task_ptr,
-            nullptr,
-            "object"
-        );
-
-        {
-            auto stage = std::make_unique<mtc::stages::MoveRelative>("retreat", cartesian_planner);
-            stage->properties().configureInitFrom(mtc::Stage::PARENT, { "group" });
-            stage->setMinMaxDistance(0.1, 0.15);
-            stage->setIKFrame(hand_frame);
-            stage->properties().set("marker_ns", "retreat");
-
-            // Set retreat direction
-            geometry_msgs::msg::Vector3Stamped vec;
-            vec.header.frame_id = "world";
-            vec.vector.x = -0.5;
-            stage->setDirection(vec);
-            task.add(std::move(stage));
-        }
-    }
+    relative_action(
+        cartesian_planner,
+        task_ptr,
+        /*relative_to = */hand_frame,
+        /*relative_x =*/ 0.0,
+        /*relative_y =*/ 0.0,
+        /*relative_z =*/ -1.0
+    );
     // place end
 
     // return hand to home
@@ -415,8 +413,6 @@ mtc::Task MTCTaskNode::createTask(){
 
     return task;
 }
-
-
 
 
 // 封裝一個等待 TCP 訊號的函式
@@ -519,7 +515,7 @@ int main(int argc, char** argv){
     mtc_task_node->setupPlanningScene();
 
     /*在這裡等待*/
-    waitForTcpSignal(5005);
+    //waitForTcpSignal(5005);
 
     // 收到訊號後，若 ROS 仍在正常運作則繼續執行
     if (rclcpp::ok()) {
